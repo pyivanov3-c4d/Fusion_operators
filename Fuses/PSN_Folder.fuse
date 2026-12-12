@@ -1,0 +1,100 @@
+-- PSN_Folder 1.0
+-- Outputs a folder path as a Text value.
+-- Empty input: the folder that contains the current composition.
+-- Unsaved composition: an empty string.
+
+-- The icon (PSN_Folder.png) ships next to the .fuse file. Fusion wants an absolute
+-- path for REGS_IconID, so look for it next to this fuse first and then in the two
+-- standard Fusion folders. If nothing is found the tool falls back to Fusion's
+-- default icon.
+local IconFile = (function()
+    local function exists(p)
+        local f = io.open(p, "rb")
+        if f then f:close(); return true end
+        return false
+    end
+    local candidates = {}
+    local ok, info = pcall(function() return debug.getinfo(1, "S") end)
+    if ok and info and info.source then
+        local src = info.source:gsub("^@", "")
+        local dir = src:match("^(.*)[/\\][^/\\]+$")
+        if dir then candidates[#candidates + 1] = dir .. "/PSN_Folder.png" end
+    end
+    local appdata = os.getenv("APPDATA")
+    if appdata then
+        candidates[#candidates + 1] = appdata .. "/Blackmagic Design/Fusion/Fuses/PSN_Folder.png"
+        candidates[#candidates + 1] = appdata .. "/Blackmagic Design/Fusion/Icons/PSN_Folder.png"
+    end
+    for _, p in ipairs(candidates) do
+        if exists(p) then return p end
+    end
+    return nil
+end)()
+
+FuRegisterClass("PSN_Folder", CT_Tool, {
+    REGS_Name = "PSN_Folder",
+    REGS_Category = "PSN\\Load",
+    REGS_OpIconString = "Fld",
+    REGS_OpDescription = "Outputs a folder path; empty input = the current project folder",
+    REGS_IconID = IconFile,
+    REG_OpNoMask = true,
+    REG_NoMotionBlurCtrls = true,
+    REG_NoPreCalcProcess = true,
+    REG_Unpredictable = true,
+    REG_TimeVariant = true,
+    REG_Fuse_NoEdit = false,
+    REG_Fuse_NoReload = false,
+})
+
+function Create()
+    InFolder = self:AddInput("Folder", "Folder", {
+        LINKID_DataType = "Text",
+        INPID_InputControl = "FileControl",
+        FC_PathBrowse = true,
+        INPS_StatusText = "Folder to output. Leave empty to output the folder of the current project; an unsaved project outputs an empty string.",
+    })
+    OutPath = self:AddOutput("Output", "Output", {LINKID_DataType = "Text", LINK_Main = 1})
+end
+
+local function trim(s)
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- Strip trailing separators, but keep a drive root such as "C:\" intact.
+local function cleanFolder(s)
+    s = trim(s)
+    if s == "" then return "" end
+    if s:match("^%a:[/\\]$") then return s end
+    while #s > 1 and s:match("[/\\]$") do
+        s = s:sub(1, -2)
+    end
+    return s
+end
+
+-- self.Comp.Filename is the full path of the saved composition, and an empty
+-- string while the composition has never been saved.
+local function compFolder(comp)
+    if not comp then return "" end
+    local ok, filename = pcall(function() return comp.Filename end)
+    if not ok or not filename then return "" end
+    filename = trim(filename)
+    if filename == "" then return "" end
+    local folder = filename:match("^(.*)[/\\][^/\\]*$")
+    if not folder then return "" end
+    return cleanFolder(folder)
+end
+
+local function basename(path)
+    return (path:gsub("^.*[/\\]", ""))
+end
+
+function Process(req)
+    local raw = InFolder:GetValue(req).Value
+    local path = raw and trim(raw) or ""
+    if path == "" then
+        path = compFolder(self.Comp)
+    else
+        path = cleanFolder(path)
+    end
+    OutPath:Set(req, Text(path))
+end

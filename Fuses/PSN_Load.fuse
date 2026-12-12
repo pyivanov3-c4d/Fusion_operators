@@ -1,0 +1,349 @@
+-- PSN_Load 1.0
+-- Folder-driven image loader for Fusion 20.
+-- Folder comes from PSN_Folder (Text link) or the folder picker.
+-- File is a FileControl: its text is the picked path, Browse opens Fusion's
+-- native image browser. Empty file = first image in the folder.
+-- Missing file = transparent frame at the comp frame size.
+
+local IMAGE_EXT = {
+    png = true, jpg = true, jpeg = true, exr = true, tif = true, tiff = true,
+    dpx = true, tga = true, bmp = true, psd = true, hdr = true, cin = true,
+    dds = true, webp = true,
+}
+
+local BuiltFolder = {}
+local CurrentList = {}
+local LastShown = {}
+local LastFolder = {}
+local FileFolder = {}
+
+local function trim(s)
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function inputText(inp, time)
+    local ok, v = pcall(function() return inp:GetSource(time) end)
+    if ok and v then return trim(v.Value or "") end
+    ok, v = pcall(function() return inp:GetValue(time) end)
+    if ok and v then return trim(v.Value or "") end
+    return ""
+end
+
+local function extOf(name)
+    return (name:match("%.([%w]+)$") or ""):lower()
+end
+
+local function basename(path)
+    return (path:gsub("^.*[/\\]", ""))
+end
+
+local function dirname(path)
+    local dir = path:match("^(.*)[/\\][^/\\]+$")
+    return dir or ""
+end
+
+-- "C:\...\plate.0001.png" -> "C:\...\plate.png"
+local function sequenceDisplay(path)
+    local name = basename(path)
+    local prefix, digits, ext = name:match("^(.-)(%d+)(%.[%w]+)$")
+    if not prefix then return path end
+    local clean = prefix:gsub("[._%-]+$", "")
+    if clean == "" then clean = prefix end
+    local dir = dirname(path)
+    if dir == "" then return clean .. ext end
+    return dir .. "\\" .. clean .. ext
+end
+
+-- Find a real numbered file for a display name such as "plate.png".
+local function sequenceActual(folder, displayPath)
+    local name = basename(displayPath)
+    local prefix, ext = name:match("^(.-)(%.[%w]+)$")
+    if not prefix then return nil end
+    local list = scanFolder(folder)
+    for _, f in ipairs(list) do
+        if f:sub(1, #prefix) == prefix and f:sub(-#ext) == ext then
+            return folder .. "\\" .. f
+        end
+    end
+    return nil
+end
+
+local function scanFolder(folder)
+    local out = {}
+    if folder == "" then return out end
+    local ok, list = pcall(function() return readdir(folder .. "\\*") end)
+    if not ok or type(list) ~= "table" then return out end
+    for _, e in ipairs(list) do
+        if type(e) == "table" and not e.IsDir then
+            local name = tostring(e.Name)
+            if IMAGE_EXT[extOf(name)] then out[#out + 1] = name end
+        end
+    end
+    table.sort(out, function(a, b) return a:lower() < b:lower() end)
+    return out
+end
+
+local function exists(path)
+    if path == "" then return false end
+    local f = io.open(path, "rb")
+    if f then f:close(); return true end
+    return false
+end
+
+local function resolvePath(value, folder)
+    value = trim(value)
+    if value == "" then return "" end
+    if value:match("[/\\]") then return value end
+    if folder == "" then return value end
+    return folder .. "\\" .. value
+end
+
+local function isSequence(path, enabled)
+    if not enabled then return false end
+    local name = basename(path)
+    return name:match("%d+%.[%w]+$") ~= nil or name:match("#") ~= nil or name:match("%%0%d*d") ~= nil
+end
+
+local function setLabel(text, time)
+    if InChosen then
+        pcall(function() InChosen:SetAttrs({LINKS_Name = text}) end)
+    end
+end
+
+local suppressFile = false
+
+local function setFile(actual, seq, time)
+    if actual == "" then return end
+    pcall(function() InActual:SetSource(Text(actual), time) end)
+    suppressFile = true
+    pcall(function() InFile:SetSource(Text(actual), time) end)
+    suppressFile = false
+    local display = seq and sequenceDisplay(actual) or actual
+    setLabel(basename(display), time)
+end
+
+local function frameFormat(self)
+    local ok, p = pcall(function() return self.Comp:GetPrefs("Comp.FrameFormat") end)
+    if ok and type(p) == "table" then
+        return p.Width or 1920, p.Height or 1080, p.Rate or 30
+    end
+    return 1920, 1080, 30
+end
+
+local function blankImage(self, req)
+    local w, h = frameFormat(self)
+    local img = Image({
+        IMG_Document = self.Comp,
+        IMG_Width = w,
+        IMG_Height = h,
+        IMG_XScale = 1.0,
+        IMG_YScale = 1.0,
+        IMG_Quality = not req:IsQuick(),
+    })
+    img:Fill(Pixel({R = 0, G = 0, B = 0, A = 0}))
+    return img
+end
+
+local function loadImage(path, frame)
+    local ok, img = pcall(function()
+        local clip = Clip(path, false)
+        clip:Open()
+        local im = clip:GetFrame(frame)
+        clip:Close()
+        return im
+    end)
+    if ok then return img end
+    return nil
+end
+
+local function firstFile(folder)
+    local list = scanFolder(folder)
+    CurrentList[folder] = list
+    if #list == 0 then return "" end
+    return folder .. "\\" .. list[1]
+end
+
+local IconFile = (function()
+    local function exists(p)
+        local f = io.open(p, "rb")
+        if f then f:close(); return true end
+        return false
+    end
+    local candidates = {}
+    local ok, info = pcall(function() return debug.getinfo(1, "S") end)
+    if ok and info and info.source then
+        local src = info.source:gsub("^@", "")
+        local dir = src:match("^(.*)[/\\][^/\\]+$")
+        if dir then candidates[#candidates + 1] = dir .. "/PSN_Load.png" end
+    end
+    local appdata = os.getenv("APPDATA")
+    if appdata then
+        candidates[#candidates + 1] = appdata .. "/Blackmagic Design/Fusion/Fuses/PSN_Load.png"
+        candidates[#candidates + 1] = appdata .. "/Blackmagic Design/Fusion/Icons/PSN_Load.png"
+    end
+    for _, p in ipairs(candidates) do
+        if exists(p) then return p end
+    end
+    return nil
+end)()
+
+FuRegisterClass("PSN_Load", CT_Tool, {
+    REGS_Name = "PSN_Load",
+    REGS_Category = "PSN\\Load",
+    REGS_OpIconString = "Pld",
+    REGS_OpDescription = "Folder image loader with file browser",
+    REGS_IconID = IconFile,
+    REG_OpNoMask = true,
+    REG_NoMotionBlurCtrls = true,
+    REG_NoPreCalcProcess = true,
+    REG_TimeVariant = true,
+    REG_Fuse_NoEdit = false,
+    REG_Fuse_NoReload = false,
+})
+
+function Create()
+    InFolder = self:AddInput("Folder", "Folder", {
+        LINKID_DataType = "Text",
+        LINK_Main = 1,
+        INP_External = true,
+        INPS_StatusText = "Connect PSN_Folder.Output to this input.",
+    })
+    InFolderLabel = self:AddInput("Folder", "FolderPath", {
+        LINKID_DataType = "Text",
+        INPID_InputControl = "LabelControl",
+        INP_External = false,
+    })
+    InChosen = self:AddInput("File", "Chosen", {
+        LINKID_DataType = "Text",
+        INPID_InputControl = "LabelControl",
+        INP_External = false,
+    })
+    InFile = self:AddInput("Browse", "File", {
+        LINKID_DataType = "Text",
+        INPID_InputControl = "FileControl",
+        FC_ClipBrowse = true,
+        INP_DoNotifyChanged = true,
+        INPS_StatusText = "Picked file. Browse lists images in this folder; an empty field uses the first image.",
+    })
+    InActual = self:AddInput("Actual path", "ActualPath", {
+        LINKID_DataType = "Text",
+        INPID_InputControl = "TextEditControl",
+        TEC_Lines = 1,
+        INP_External = false,
+        IC_Visible = false,
+    })
+    InRefresh = self:AddInput("Refresh folder", "RefreshFolder", {
+        LINKID_DataType = "Number",
+        INPID_InputControl = "CheckboxControl",
+        INP_Default = 0,
+        INP_DoNotifyChanged = true,
+        INPS_StatusText = "Tick once after connecting PSN_Folder; it reads the link, fills File and points Browse at that folder.",
+    })
+    InAsSequence = self:AddInput("As sequence", "AsSequence", {
+        LINKID_DataType = "Number",
+        INPID_InputControl = "CheckboxControl",
+        INP_Default = 1,
+        INP_DoNotifyChanged = true,
+    })
+    InTimeOffset = self:AddInput("Time offset", "TimeOffset", {
+        LINKID_DataType = "Number",
+        INPID_InputControl = "ScrewControl",
+        INP_Default = 0,
+        INP_Integer = true,
+    })
+    InFreeze = self:AddInput("Freeze time", "FreezeTime", {
+        LINKID_DataType = "Number",
+        INPID_InputControl = "CheckboxControl",
+        INP_Default = 0,
+    })
+    InFreezeFrame = self:AddInput("Selected frame", "FreezeFrame", {
+        LINKID_DataType = "Number",
+        INPID_InputControl = "ScrewControl",
+        INP_Default = 0,
+        INP_Integer = true,
+        INP_Disabled = true,
+    })
+
+    OutImage = self:AddOutput("Output", "Output", {LINKID_DataType = "Image", LINK_Main = 1})
+end
+
+local function syncFolder(time)
+    local folder = inputText(InFolder, time)
+    local seq = InAsSequence:GetValue(time).Value > 0.5
+    pcall(function() InFolderLabel:SetAttrs({LINKS_Name = folder}) end)
+    local file = trim(InFile:GetValue(time).Value or "")
+    local inside = file ~= "" and folder ~= "" and file:sub(1, #folder) == folder
+    if file == "" or not inside or not exists(file) then
+        local first = firstFile(folder)
+        if first ~= "" then setFile(first, seq, time) end
+    else
+        local display = seq and sequenceDisplay(file) or file
+        setLabel(basename(display), time)
+    end
+end
+
+function NotifyChanged(inp, param, time)
+    if inp == InFolder then
+        syncFolder(time)
+    elseif inp == InRefresh and param and param.Value > 0.5 then
+        syncFolder(time)
+        InRefresh:SetSource(Number(0), time)
+    elseif inp == InFile then
+        if suppressFile then return end
+        local value = trim(InFile:GetValue(time).Value or "")
+        local seq = InAsSequence:GetValue(time).Value > 0.5
+        local display = seq and sequenceDisplay(value) or value
+        setLabel(basename(display), time)
+    elseif inp == InAsSequence then
+        local value = trim(InFile:GetValue(time).Value or "")
+        local display = (param and param.Value > 0.5) and sequenceDisplay(value) or value
+        setLabel(basename(display), time)
+    elseif inp == InFreeze then
+        InFreezeFrame:SetAttrs({INP_Disabled = not (param and param.Value > 0.5)})
+    end
+end
+
+function Process(req)
+    local folder = trim(InFolder:GetValue(req).Value or "")
+    local seq = InAsSequence:GetValue(req).Value > 0.5
+    local freezeOn = InFreeze:GetValue(req).Value > 0.5
+    pcall(function() InFreezeFrame:SetAttrs({INP_Disabled = not freezeOn}) end)
+
+    local shown = trim(InFile:GetValue(req).Value or "")
+    local actual = resolvePath(shown, folder)
+    if (actual == "" or not exists(actual)) and seq and shown ~= "" and not shown:match("%d+%.[%w]+$") then
+        actual = sequenceActual(folder, shown) or actual
+    end
+    if actual == "" or not exists(actual) then
+        actual = trim(InActual:GetValue(req).Value or "")
+    end
+    if (actual == "" or not exists(actual)) and shown == "" then
+        actual = firstFile(folder)
+        if actual ~= "" then setFile(actual, seq, req.Time) end
+    end
+
+    if actual == "" or not exists(actual) then
+        OutImage:Set(req, blankImage(self, req))
+        return
+    end
+
+    local display = seq and sequenceDisplay(actual) or actual
+    setLabel(basename(display), req.Time)
+    if LastFolder[self.Name] ~= folder then
+        pcall(function() InFolderLabel:SetAttrs({LINKS_Name = folder}) end)
+        LastFolder[self.Name] = folder
+    end
+
+    local _, _, fps = frameFormat(self)
+    local frame = 0
+    if isSequence(actual, seq) then
+        if freezeOn then
+            frame = math.floor(InFreezeFrame:GetValue(req).Value + 0.5)
+        else
+            frame = math.floor((req.Time or 0) * fps + 0.5) + math.floor(InTimeOffset:GetValue(req).Value + 0.5)
+        end
+    end
+
+    local img = loadImage(actual, frame)
+    OutImage:Set(req, img or blankImage(self, req))
+end

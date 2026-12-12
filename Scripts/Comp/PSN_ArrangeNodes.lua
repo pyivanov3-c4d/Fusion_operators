@@ -1,8 +1,18 @@
 -- PSN Arrange Nodes | Fusion composition script
+-- START UNDERLAY RULE: the PSN_INPUTS frame holds two columns at most and nothing else.
+--   column 0 = PSN_Folder (only when the comp has any), column 1 = Loader / MediaIn / PSN_Load
+--   (column 0 when there is no PSN_Folder). Every other tool, router and mask junction stays
+--   to the right of those columns, so every row starts inside the frame.
 -- Long spans use exterior lanes. Layout scores approximate wires as line segments.
 -- Rebuild all underlays and bypass existing PipeRouters before planning the flow.
 local COL_STEP, ROW_STEP = 1.5, 1.5
 local ISLAND_GAP, INPUTS_LEFT = 3, true
+local START_GAP = 0      -- empty columns between the start underlay and the first flow column (0 = none)
+-- frame margins and tile size in FILE units (the units Underlay Size uses); converted with the
+-- flow-to-file ratio measured from your own nodes, so frames fit at any grid scale
+local FRAME_TILE_W, FRAME_TILE_H = 96, 28
+local FRAME_PAD_X, FRAME_PAD_TOP, FRAME_PAD_BOT = 16, 44, 16
+local FRAME_PAD_RIGHT = 72  -- extra room so the loader column stays inside the right edge
 local UND_X, UND_Y = 110, 33
 local TILE_W, TILE_H = 0.87, 0.79
 local owner = "PSN.ArrangeNodes.GeneratedV2"
@@ -57,6 +67,35 @@ local n = #names
 if n == 0 then print("PSN_ArrangeNodes: no nodes to arrange") return end
 if minX == math.huge then minX = 0 end
 if minY == math.huge then minY = 0 end
+
+-- Measure how many file units one flow unit is (per axis) by comparing flow:GetPos with the Pos
+-- saved in each tool's settings. UND_X/UND_Y are only the fallback when that is unavailable.
+do
+    local pts={}
+    for _,name in ipairs(names) do
+        if #pts>=80 then break end
+        local ok,saved=pcall(function()
+            local vi=toolByName[name]:SaveSettings().Tools[name].ViewInfo
+            return {tonumber(vi.Pos[1]),tonumber(vi.Pos[2])}
+        end)
+        local okP,fx,fy=pcall(function() return flow:GetPos(toolByName[name]) end)
+        if ok and saved and saved[1] and saved[2] and okP and type(fx)=="number" then
+            pts[#pts+1]={fx,fy,saved[1],saved[2]}
+        end
+    end
+    local function ratio(fi,si)
+        local bestSpan,k=0,nil
+        for i=1,#pts do for j=i+1,#pts do
+            local span=math.abs(pts[i][fi]-pts[j][fi])
+            if span>bestSpan then bestSpan=span; k=(pts[i][si]-pts[j][si])/(pts[i][fi]-pts[j][fi]) end
+        end end
+        if bestSpan>=0.5 and k and k>=15 and k<=1000 then return k end
+    end
+    local kx,ky=ratio(1,3),ratio(2,4)
+    if kx then UND_X=kx end
+    if ky then UND_Y=ky end
+    print(string.format("Flow scale: %.1f x %.1f file units per flow unit (%s)",UND_X,UND_Y,(kx and ky) and "measured" or "fallback"))
+end
 
 
 -- ---------------------------------------------------------------- graph
@@ -212,20 +251,41 @@ end
 -- ---------------------------------------------------------------- columns + lanes
 
 local col, lane, place = {}, {}, {}
-local inputNames,endNames,inputSet,endSet={},{},{},{}
-local function media(v) return regidOf[v]=="Loader" or regidOf[v]=="MediaIn" end
+local inputNames,endNames,inputSet,endSet,folderSet={},{},{},{},{}
+-- a tool is a PSN kind when its RegID or its name starts with the kind (macros / groups)
+local FOLDER_KIND,LOAD_KIND="PSN_Folder","PSN_Load"
+local function kindIs(v,kind)
+    local k=kind:lower()
+    return tostring(regidOf[v] or ""):lower():sub(1,#k)==k or v:lower():sub(1,#k)==k
+end
+local function folder(v) return kindIs(v,FOLDER_KIND) end
+local function media(v)
+    return regidOf[v]=="Loader" or regidOf[v]=="MediaIn" or (kindIs(v,LOAD_KIND) and not folder(v))
+end
+-- F = number of columns in front of the loaders: 1 when the comp has PSN_Folder nodes
+local F=0
+for _,v in ipairs(names) do
+    if folder(v) then folderSet[v]=true; F=1
+    elseif media(v) then inputSet[v]=true end
+end
 for _,isl in ipairs(islands) do
-    local hasMedia=false
-    for _,v in ipairs(isl.names) do if media(v) then hasMedia=true end end
     for _,v in ipairs(isl.names) do
-        if media(v) or (not hasMedia and #preds[v]==0) then inputSet[v]=true end
-        if #succs[v]==0 then endSet[v]=true end
+        if #succs[v]==0 and not folderSet[v] then endSet[v]=true end
     end
 end
+local IC=F+1+START_GAP   -- first column a non-input tool or router may use
+-- only these kinds may sit inside the start underlay; generators and other roots do not
 for _,v in ipairs(names) do
-    if media(v) then inputSet[v]=true end
-    if inputSet[v] then inputNames[#inputNames+1]=v end
+    if folderSet[v] or inputSet[v] then inputNames[#inputNames+1]=v end
     if endSet[v] then endNames[#endNames+1]=v end
+end
+-- the start underlay owns its members: they must not also be framed as outputs
+local startSet={}
+for _,v in ipairs(inputNames) do startSet[v]=true end
+do
+    local kept={}
+    for _,v in ipairs(endNames) do if not startSet[v] then kept[#kept+1]=v end end
+    endNames=kept
 end
 
 -- Partition the connected graph into paths, starting with the longest path
@@ -243,8 +303,10 @@ for _,isl in ipairs(islands) do
             local longest,first={},math.huge
             if not inputSet[v] then
                 for _,e in ipairs(preds[v]) do
-                    local path=upstream(e.name)
-                    if #path>#longest or (#path==#longest and e.idx<first) then longest,first=path,e.idx end
+                    if not folderSet[e.name] then
+                        local path=upstream(e.name)
+                        if #path>#longest or (#path==#longest and e.idx<first) then longest,first=path,e.idx end
+                    end
                 end
             end
             visiting[v]=nil
@@ -256,21 +318,22 @@ for _,isl in ipairs(islands) do
         end
         local best={}
         for _,v in ipairs(isl.names) do
-            if not taken[v] and (#isl.lines>0 or endSet[v]) then
+            if not taken[v] and not folderSet[v] and (#isl.lines>0 or endSet[v]) then
                 local line=upstream(v)
                 if #line>#best then best=line end
             end
         end
         if #best==0 then
-            for _,v in ipairs(isl.names) do if not taken[v] then best=upstream(v);break end end
+            for _,v in ipairs(isl.names) do if not taken[v] and not folderSet[v] then best=upstream(v);break end end
         end
         if #best==0 then break end
         for _,v in ipairs(best) do taken[v]=true end
         isl.lines[#isl.lines+1]=best
         right=math.max(right,#best+1-(inputSet[best[1]] and 1 or 0)-(endSet[best[#best]] and 1 or 0))
     end
-    isl.sink=isl.lines[1][#isl.lines[1]]
+    isl.sink=isl.lines[1] and isl.lines[1][#isl.lines[1]]
 end
+right=right+F+START_GAP   -- folder column + gap push every path to the right
 
 local pinned={}
 local offsetLane=0
@@ -294,8 +357,8 @@ for _,isl in ipairs(islands) do
         local function try(x,y,dy)
             local trial={}
             for i,v in ipairs(line) do
-                local cx=inputSet[v] and 0 or endSet[v] and right or (vertical and x or x+i-1)
-                if cx<0 or cx>right or (not inputSet[v] and not endSet[v] and (cx<1 or cx>=right)) then return end
+                local cx=inputSet[v] and F or endSet[v] and right or (vertical and x or x+i-1)
+                if cx<0 or cx>right or (not inputSet[v] and not endSet[v] and (cx<IC or cx>=right)) then return end
                 local cy=y+(i-1)*dy
                 if occupied[cell(cx,cy)] then return end
                 trial[v]={x=cx,y=cy}
@@ -310,11 +373,11 @@ for _,isl in ipairs(islands) do
             end
             if not best or cost<best then best,chosen=cost,trial end
         end
-        if index==1 then try(inputSet[line[1]] and 0 or 1,0,0) end
+        if index==1 then try(inputSet[line[1]] and IC-1 or IC,0,0) end
         if not chosen then
             for distance=1,#isl.names+1 do
                 for _,sign in ipairs({-1,1}) do
-                    for x=1,right-1 do
+                    for x=IC,right-1 do
                         local dy=vertical and -sign or 0
                         try(x,anchorY+sign*distance-(#line-1)*dy,dy)
                     end
@@ -332,6 +395,33 @@ for _,isl in ipairs(islands) do
         for _,w in ipairs(edges) do
             if (chosen[w.src] or chosen[w.dst]) and points[w.src] and points[w.dst] then
                 segments[#segments+1]={points[w.src],points[w.dst]}
+            end
+        end
+    end
+
+    -- PSN_Folder column: each folder stands on the row of the load it feeds
+    for _,v in ipairs(isl.names) do
+        if folderSet[v] then
+            local want
+            for _,e in ipairs(succs[v]) do
+                local dest=points[e.name]
+                if dest and (want==nil or dest.y<want) then want=dest.y end   -- top row of its loads
+            end
+            want=want or 0
+            local y
+            for d=0,#isl.names+2 do
+                for _,sign in ipairs(d==0 and {0} or {-1,1}) do
+                    if y==nil and not occupied[cell(0,want+sign*d)] then y=want+sign*d end
+                end
+                if y~=nil then break end
+            end
+            points[v]={x=0,y=y}
+            occupied[cell(0,y)]=true
+            pinned[v]=true
+            for _,w in ipairs(edges) do
+                if (w.src==v or w.dst==v) and points[w.src] and points[w.dst] then
+                    segments[#segments+1]={points[w.src],points[w.dst]}
+                end
             end
         end
     end
@@ -356,6 +446,7 @@ for _,isl in ipairs(islands) do
             -- Compare direct, one-bend and outer routes. Reserve enough room
             -- for both router sockets and Flow grid snapping.
             for _,bend in ipairs(bends) do
+                if bend.x<IC then return end   -- never inside the start columns
                 for _,q in ipairs(obstacles) do
                     if math.abs(q.x-bend.x)<1 and math.abs(q.y-bend.y)<1 then return end
                 end
@@ -373,13 +464,13 @@ for _,isl in ipairs(islands) do
         end
         consider({})
         for step=1,2 do
-            consider({{x=a.x+dir*step,y=b.y}})
+            consider({{x=math.max(a.x+dir*step,IC),y=b.y}})
             consider({{x=b.x-dir*step,y=a.y}})
         end
         for depth=1,#long+1 do
             local previous=best
             for _,y in ipairs({top-depth,bottom+depth}) do
-                consider({{x=a.x+dir,y=y},{x=b.x-dir,y=y}})
+                consider({{x=math.max(a.x+dir,IC),y=y},{x=b.x-dir,y=y}})
             end
             if depth>=3 and best==previous then break end
         end
@@ -401,11 +492,12 @@ for _,isl in ipairs(islands) do
 end
 local freeInputs,freeNodes=0,0
 for _,v in ipairs(loose) do
-    if inputSet[v] then
-        place[v]={x=0,y=(offsetLane+freeInputs)*ROW_STEP}
+    if inputSet[v] or folderSet[v] then
+        place[v]={x=(inputSet[v] and F or 0)*COL_STEP,y=(offsetLane+freeInputs)*ROW_STEP}
         freeInputs=freeInputs+1
     else
-        place[v]={x=(1+freeNodes%math.max(1,right-1))*COL_STEP,y=(offsetLane+math.floor(freeNodes/math.max(1,right-1)))*ROW_STEP}
+        local span=math.max(1,right-IC)
+        place[v]={x=(IC+freeNodes%span)*COL_STEP,y=(offsetLane+math.floor(freeNodes/span))*ROW_STEP}
         freeNodes=freeNodes+1
     end
 end
@@ -460,7 +552,7 @@ for _,g in ipairs(hubs) do
             for dx=-radius,radius do
                 for _,sign in ipairs({-1,1}) do
                     local p={x=src.x+dx,y=src.y+sign*radius}
-                    local free=true
+                    local free=p.x>=IC
                     for _,q in pairs(taken) do
                         if math.abs(p.x-q.x)<.9 and math.abs(p.y-q.y)<.9 then free=false;break end
                     end
@@ -592,14 +684,24 @@ local function refine()
     end
     local best=score()
     local initial=best.length
+    local interiorX=minX+IC*COL_STEP
+    local function allowed(group,d)
+        for _,p in ipairs(group) do
+            local nm=p.tool:GetAttrs().TOOLS_Name
+            if not inputSet[nm] and not folderSet[nm] and p.x+d[1]<interiorX-0.26 then return false end
+        end
+        return true
+    end
     local function move(group,deltas)
         local old={}
         for i,p in ipairs(group) do old[i]={p.x,p.y} end
         local target,choice=best,nil
         for _,d in ipairs(deltas) do
-            for i,p in ipairs(group) do p.x,p.y=old[i][1]+d[1],old[i][2]+d[2] end
-            local s=score()
-            if improves(s,target) then target,choice=s,d end
+            if allowed(group,d) then
+                for i,p in ipairs(group) do p.x,p.y=old[i][1]+d[1],old[i][2]+d[2] end
+                local s=score()
+                if improves(s,target) then target,choice=s,d end
+            end
         end
         for i,p in ipairs(group) do p.x,p.y=old[i][1],old[i][2] end
         if choice then
@@ -623,7 +725,7 @@ local function refine()
             cur=up
         end
         local function movable(name)
-            return not pinned[name] and not trunk[name] and regidOf[name]~="Loader" and regidOf[name]~="MediaIn"
+            return not pinned[name] and not trunk[name] and not inputSet[name] and not folderSet[name]
         end
         -- Pass 1: move unshared upstream branches as a unit.
         for _,dst in ipairs(isl.names) do
@@ -674,47 +776,84 @@ end
 refine()
 
 local fallback=0
-local function bounds(name)
-    local t=toolByName[name]
-    local x,y=flow:GetPos(t)
-    local w,h=TILE_W,TILE_H
-    local ok,size=pcall(function()
-        local setting=t:SaveSettings()
-        return setting.Tools[name].ViewInfo.Size
-    end)
-    if ok and size and tonumber(size[1]) and tonumber(size[2]) and size[1]>0 and size[2]>0 then
-        w,h=size[1]/UND_X,size[2]/UND_Y
-    else fallback=fallback+1 end
-    return x-w/2,y-h/2,x+w/2,y+h/2
-end
 local function frameGroup(label,members,tint)
     if #members==0 then return end
     local l,t,r,b=math.huge,math.huge,-math.huge,-math.huge
     for _,name in ipairs(members) do
-        local x,y,u,v=bounds(name)
-        l,t,r,b=math.min(l,x),math.min(t,y),math.max(r,u),math.max(b,v)
+        local x,y=flow:GetPos(toolByName[name])
+        l,t,r,b=math.min(l,x),math.min(t,y),math.max(r,x),math.max(b,y)
     end
-    -- Underlays grow downwards from the title bar. Reserve room above the
-    -- top tile for the title and grid snapping as well as its input sockets.
-    local cx=(l+r)/2
-    local top=math.floor(t-1)
-    local width=(r-l+1.5)*UND_X
-    local height=(b+0.8-top)*UND_Y
+    -- the frame is the bounding box of the tile CENTRES plus half a tile and a margin, all
+    -- converted from file units with the measured scale; the top margin holds the title bar
+    local hw,hh=FRAME_TILE_W/2/UND_X,FRAME_TILE_H/2/UND_Y
+    local left,right=l-hw-FRAME_PAD_X/UND_X,r+hw+FRAME_PAD_RIGHT/UND_X
+    local top,bottom=t-hh-FRAME_PAD_TOP/UND_Y,b+hh+FRAME_PAD_BOT/UND_Y
     local id=label
     local suffix=1
     while comp:FindTool(id) do suffix=suffix+1; id=label.."_"..suffix end
-    local data=string.format("{Tools=ordered(){%s=Underlay{ViewInfo=UnderlayInfo{Pos={%g,%g},Size={%g,%g}}}}}",
-        id,cx,top,width,height)
-    flow:Select()
-    comp:Paste(assert(bmd.readstring(data)))
-    local frame=assert(comp:FindTool(id),"Could not identify pasted underlay "..id)
-    frame:SetData(owner,"frame")
-    flow:SetPos(frame,cx-width/(2*UND_X)+0.5,top)
-    frame.TileColor=tint
+    local function paste(px,py)
+        local data=string.format("{Tools=ordered(){%s=Underlay{ViewInfo=UnderlayInfo{Pos={%g,%g},Size={%g,%g}}}}}",
+            id,px,py,(right-px)*UND_X,(bottom-py)*UND_Y)
+        flow:Select()
+        comp:Paste(assert(bmd.readstring(data)))
+        local f=assert(comp:FindTool(id),"Could not identify pasted underlay "..id)
+        f:SetData(owner,"frame")
+        f.TileColor=tint
+        return f
+    end
+    -- Fusion snaps the corner to its grid: find the slot at or up-left of the wanted corner,
+    -- then size the frame from where it really sits so the far edges stay exact
+    local frame=paste(left,top)
+    local bx,by,bd
+    for _,dx in ipairs({0,-0.25,-0.5,-0.75,-1}) do
+        for _,dy in ipairs({0,-0.25,-0.5,-0.75,-1}) do
+            flow:SetPos(frame,left+dx,top+dy)
+            local x,y=flow:GetPos(frame)
+            if type(x)=="number" and x<=left+1e-6 and y<=top+1e-6 then
+                local d=(left-x)+(top-y)
+                if not bd or d<bd-1e-9 then bd,bx,by=d,x,y end
+            end
+        end
+    end
+    if not bx then bx,by=flow:GetPos(frame) end
+    if math.abs(bx-left)>0.01 or math.abs(by-top)>0.01 then
+        frame:Delete()
+        frame=paste(bx,by)
+    end
+    flow:SetPos(frame,bx,by)
 end
-frameGroup("PSN_INPUTS_1",inputNames,{R=.72,G=.58,B=.86})
+-- start block sits well left of the rest of the graph
+for _,n in ipairs(inputNames) do
+    local x,y=flow:GetPos(toolByName[n])
+    flow:SetPos(toolByName[n],x-3*COL_STEP,y)
+end
+frameGroup("PSN_START_1",inputNames,{R=.72,G=.58,B=.86})
 frameGroup("PSN_OUTPUTS_1",endNames,{R=.93,G=.55,B=.13})
 print(string.format("Arranged %d operators with %d waypoints. %d frame members used standard tile dimensions.",n,count,fallback))
+-- audit: the start underlay may hold only PSN_Folder / Loader / MediaIn / PSN_Load
+do
+    local inSet={}
+    for _,v in ipairs(inputNames) do inSet[v]=true end
+    local maxX,top,bottom=-math.huge,math.huge,-math.huge
+    for _,v in ipairs(inputNames) do
+        local x,y=flow:GetPos(toolByName[v])
+        maxX,top,bottom=math.max(maxX,x),math.min(top,y),math.max(bottom,y)
+    end
+    local intruders={}
+    if maxX>-math.huge then
+        for _,t in pairs(comp:GetToolList(false) or {}) do
+            local nm=t:GetAttrs().TOOLS_Name
+            if t:GetAttrs().TOOLS_RegID~="Underlay" and not inSet[nm] then
+                local ok,x,y=pcall(function() return flow:GetPos(t) end)
+                if ok and type(x)=="number" and x<=maxX+TILE_W/2 and y>=top-TILE_H/2 and y<=bottom+TILE_H/2 then
+                    intruders[#intruders+1]=nm
+                end
+            end
+        end
+    end
+    print(string.format("Start underlay: %d member(s), %d column(s), %d foreign tool(s) inside%s",
+        #inputNames,F+1,#intruders,#intruders>0 and (": "..table.concat(intruders,", ")) or ""))
+end
 end
 
 print("PSN Arrange Nodes: arranging "..tostring(comp:GetAttrs().COMPS_Name)..". Please wait.")
