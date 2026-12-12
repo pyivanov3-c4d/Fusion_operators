@@ -57,11 +57,15 @@ end
 -- Find a real numbered file for a display name such as "plate.png".
 local function sequenceActual(folder, displayPath)
     local name = basename(displayPath)
-    local prefix, ext = name:match("^(.-)(%.[%w]+)$")
-    if not prefix then return nil end
-    local list = scanFolder(folder)
-    for _, f in ipairs(list) do
-        if f:sub(1, #prefix) == prefix and f:sub(-#ext) == ext then
+    local stem, ext = name:match("^(.-)(%.[%w]+)$")
+    if not stem then return nil end
+    local prefix = stem:gsub("%d+$", "")
+    if prefix == "" then prefix = stem end
+    local ok, list = pcall(function() return readdir(folder .. "\\*") end)
+    if not ok or not list then return nil end
+    for _, entry in ipairs(list) do
+        local f = entry.Name
+        if not entry.IsDir and f:sub(1, #prefix) == prefix and f:sub(-#ext) == ext then
             return folder .. "\\" .. f
         end
     end
@@ -118,6 +122,14 @@ local function setFile(actual, seq, time)
     suppressFile = true
     pcall(function() InFile:SetSource(Text(actual), time) end)
     suppressFile = false
+    local display = seq and sequenceDisplay(actual) or actual
+    setLabel(basename(display), time)
+end
+
+-- Process must not write the FileControl: updating it outside NotifyChanged breaks the node.
+local function showActual(actual, seq, time)
+    if actual == "" then return end
+    pcall(function() InActual:SetSource(Text(actual), time) end)
     local display = seq and sequenceDisplay(actual) or actual
     setLabel(basename(display), time)
 end
@@ -273,9 +285,15 @@ local function syncFolder(time)
     pcall(function() InFolderLabel:SetAttrs({LINKS_Name = folder}) end)
     local file = trim(InFile:GetValue(time).Value or "")
     local inside = file ~= "" and folder ~= "" and file:sub(1, #folder) == folder
-    if file == "" or not inside or not exists(file) then
+    if file == "" then
         local first = firstFile(folder)
         if first ~= "" then setFile(first, seq, time) end
+    elseif not inside or not exists(file) then
+        local name = basename(file)
+        local candidate = folder .. "\\" .. name
+        local actual = candidate
+        if not exists(actual) and seq then actual = sequenceActual(folder, name) or candidate end
+        setFile(actual, seq, time)
     else
         local display = seq and sequenceDisplay(file) or file
         setLabel(basename(display), time)
@@ -310,16 +328,36 @@ function Process(req)
     pcall(function() InFreezeFrame:SetAttrs({INP_Disabled = not freezeOn}) end)
 
     local shown = trim(InFile:GetValue(req).Value or "")
-    local actual = resolvePath(shown, folder)
-    if (actual == "" or not exists(actual)) and seq and shown ~= "" and not shown:match("%d+%.[%w]+$") then
-        actual = sequenceActual(folder, shown) or actual
+    local absolute = shown:match("^[A-Za-z]:[/\\]") ~= nil or shown:sub(1, 2) == "\\\\"
+    local inside = shown == "" or not absolute or (folder ~= "" and shown:sub(1, #folder) == folder)
+    local actual = ""
+    if inside then actual = resolvePath(shown, folder) end
+    if (actual == "" or not exists(actual)) and inside and seq and shown ~= "" then
+        local found = sequenceActual(folder, shown)
+        if found then
+            actual = found
+            setFile(actual, seq, req.Time)
+        end
     end
-    if actual == "" or not exists(actual) then
+    if (actual == "" or not exists(actual)) and inside then
         actual = trim(InActual:GetValue(req).Value or "")
     end
-    if (actual == "" or not exists(actual)) and shown == "" then
-        actual = firstFile(folder)
-        if actual ~= "" then setFile(actual, seq, req.Time) end
+    if (actual == "" or not exists(actual)) and (shown == "" or not inside) then
+        local name = basename(shown)
+        if name ~= "" then
+            local candidate = folder .. "\\" .. name
+            if exists(candidate) then
+                actual = candidate
+            elseif seq then
+                actual = sequenceActual(folder, name) or candidate
+            else
+                actual = candidate
+            end
+            setFile(actual, seq, req.Time)
+        else
+            actual = firstFile(folder)
+            if actual ~= "" then setFile(actual, seq, req.Time) end
+        end
     end
 
     if actual == "" or not exists(actual) then
@@ -347,3 +385,7 @@ function Process(req)
     local img = loadImage(actual, frame)
     OutImage:Set(req, img or blankImage(self, req))
 end
+
+
+
+
