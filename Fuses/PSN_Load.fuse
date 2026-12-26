@@ -378,14 +378,14 @@ function Process(req)
         if freezeOn then
             frame = math.floor(InFreezeFrame:GetValue(req).Value + 0.5)
         else
-            frame = math.floor((req.Time or 0) * fps + 0.5) + math.floor(InTimeOffset:GetValue(req).Value + 0.5)
+            -- req.Time is already a frame number, not seconds.
+            frame = math.floor((req.Time or 0) + 0.5) + math.floor(InTimeOffset:GetValue(req).Value + 0.5)
         end
     end
 
     local img = loadImage(actual, frame)
     OutImage:Set(req, img or blankImage(self, req))
 end
-
 
 
 
